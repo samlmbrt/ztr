@@ -412,21 +412,23 @@ TEST is_ascii_high_byte_at_end_heap_string(void) {
 /* ---- ztr_from_buf with len close to ZTR_MAX_LEN (overflow) ---- */
 
 /* from_buf with len == ZTR_MAX_LEN + 1 must return ZTR_ERR_OVERFLOW without
- * allocating or modifying the output ztr. */
+ * allocating, and must leave the output ztr as a valid empty string. */
 TEST from_buf_len_just_over_max_returns_overflow(void) {
     /* We only pass the length — we don't need a real buffer of that size
      * because the overflow check happens before any dereference. */
     const char *dummy = "x";
     ztr s;
-    /* Deliberately leave s uninitialised to confirm it is not touched. */
-    ztr_init(&s);
+    /* Fill s with garbage, as an uninitialised stack object would be, to
+     * confirm the failed constructor still leaves it valid. */
+    memset(&s, 0xAA, sizeof(s));
 
     ztr_err err = ztr_from_buf(&s, dummy, ZTR_MAX_LEN + 1);
     ASSERT_EQ(ZTR_ERR_OVERFLOW, err);
 
-    /* The ztr must still be in a valid (empty) state because from_buf calls
-     * ztr_init before any allocation. */
+    /* The ztr must be in a valid (empty) state because from_buf calls
+     * ztr_init before anything else. */
     ASSERT(ztr_is_empty(&s));
+    ASSERT_EQ(ZTR_SSO_CAP, ztr_capacity(&s));
 
     ztr_free(&s);
     PASS();
