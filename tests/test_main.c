@@ -12,6 +12,9 @@ extern SUITE(utf8);
 extern SUITE(interop);
 extern SUITE(edge_cases);
 extern SUITE(view);
+extern SUITE(gaps);
+extern SUITE(hardening);
+extern SUITE(fastpaths);
 
 GREATEST_MAIN_DEFS();
 
@@ -29,6 +32,9 @@ int main(int argc, char **argv) {
     RUN_SUITE(interop);
     RUN_SUITE(view);
     RUN_SUITE(edge_cases);
+    RUN_SUITE(gaps);
+    RUN_SUITE(hardening);
+    RUN_SUITE(fastpaths);
 
     GREATEST_MAIN_END();
 }

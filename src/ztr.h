@@ -4,11 +4,30 @@
 #ifndef ZTR_H
 #define ZTR_H
 
+#include <assert.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+
+/* The default allocator macros below expand to malloc/realloc/free, and
+   ztr_detach() callers are told to release with ZTR_FREE, so make sure those
+   names are declared for every includer. */
+#if !defined(ZTR_MALLOC) || !defined(ZTR_REALLOC) || !defined(ZTR_FREE)
+#include <stdlib.h>
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#define ZTR_P_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#else
+#define ZTR_P_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#endif
+
+/* Debug-only contract checks: a NULL ztr pointer, a broken invariant. Compiled
+   out when NDEBUG is defined. */
+#define ZTR_P_ASSERT(cond) assert(cond)
 
 #if defined(__GNUC__) || defined(__clang__)
 #define ZTR_PRINTF_FMT(fmt_idx, arg_idx) __attribute__((format(printf, fmt_idx, arg_idx)))
@@ -46,10 +65,10 @@
 #define ZTR_SSO_CAP (sizeof(char *) + sizeof(size_t) - 1)
 #define ZTR_NPOS ((size_t)-1)
 
-/* Printf helpers for ztr (mirrors ZTR_VIEW_FMT/ZTR_VIEW_ARG below). */
+/* Printf helpers for ztr (mirrors ZTR_VIEW_FMT/ZTR_VIEW_ARG below). ZTR_ARG
+   evaluates its argument more than once. */
 #define ZTR_FMT "%.*s"
-#define ZTR_ARG(s)                                                                                 \
-    (int)(ztr_len(s) > (size_t)INT_MAX ? (size_t)INT_MAX : ztr_len(s)), ztr_cstr(s)
+#define ZTR_ARG(s) (int)(ztr_len(s) > (size_t)INT_MAX ? (size_t)INT_MAX : ztr_len(s)), ztr_cstr(s)
 
 /* --- Data structure --- */
 
@@ -64,8 +83,8 @@ typedef struct ztr {
     };
 } ztr;
 
-_Static_assert(sizeof(ztr) == sizeof(size_t) * 3, "unexpected ztr struct size");
-_Static_assert(sizeof(size_t) >= 2, "ztr requires size_t of at least 16 bits");
+ZTR_P_STATIC_ASSERT(sizeof(ztr) == sizeof(size_t) * 3, "unexpected ztr struct size");
+ZTR_P_STATIC_ASSERT(sizeof(size_t) >= 2, "ztr requires size_t of at least 16 bits");
 
 /* --- Error handling --- */
 
@@ -82,17 +101,24 @@ typedef enum {
 
 static inline bool ztr_p_is_heap(const ztr *s) { return (s->len & ZTR_HEAP_BIT) != 0; }
 
-/* --- Accessors (static inline, infallible) --- */
+/* --- Accessors (static inline, infallible) ---
+   s must not be NULL: checked by an assert in debug builds, undefined behaviour
+   otherwise. */
 
-static inline size_t ztr_len(const ztr *s) { return s->len & ~ZTR_HEAP_BIT; }
+static inline size_t ztr_len(const ztr *s) {
+    ZTR_P_ASSERT(s != NULL);
+    return s->len & ~ZTR_HEAP_BIT;
+}
 
 static inline const char *ztr_cstr(const ztr *s) {
+    ZTR_P_ASSERT(s != NULL);
     return ztr_p_is_heap(s) ? s->heap.data : s->sso;
 }
 
 static inline bool ztr_is_empty(const ztr *s) { return ztr_len(s) == 0; }
 
 static inline size_t ztr_capacity(const ztr *s) {
+    ZTR_P_ASSERT(s != NULL);
     return ztr_p_is_heap(s) ? s->heap.cap : ZTR_SSO_CAP;
 }
 
@@ -146,12 +172,14 @@ ztr_err ztr_p_append_byte_slow(ztr *s, char c);
    write the byte directly and update the length. No self-ref check needed
    (the address of a local char can never alias the internal buffer). */
 static inline ztr_err ztr_append_byte(ztr *s, char c) {
-    size_t len = ztr_len(s);
+    ZTR_P_ASSERT(s != NULL);
+    size_t raw = s->len; /* read once: the byte stores below may alias it */
+    size_t len = raw & ~ZTR_HEAP_BIT;
     if (len < ztr_capacity(s)) {
         char *buf = ztr_p_is_heap(s) ? s->heap.data : s->sso;
         buf[len] = c;
         buf[len + 1] = '\0';
-        s->len = (s->len & ZTR_HEAP_BIT) | (len + 1);
+        s->len = raw + 1; /* len < capacity <= ZTR_MAX_LEN: cannot carry into the heap bit */
         return ZTR_OK;
     }
     return ztr_p_append_byte_slow(s, c);
@@ -193,6 +221,8 @@ typedef struct {
     bool ztr_p_done;
 } ztr_split_iter;
 
+ZTR_P_STATIC_ASSERT(sizeof(ztr_split_iter) <= 48, "ztr_split_iter size check");
+
 void ztr_split_begin(ztr_split_iter *it, const ztr *s, const char *delim);
 bool ztr_split_next(ztr_split_iter *it, const char **part, size_t *part_len);
 
@@ -212,7 +242,10 @@ ztr_err ztr_utf8_append(ztr *s, uint32_t codepoint);
 
 /* --- Interop --- */
 
-static inline char *ztr_data_mut(ztr *s) { return ztr_p_is_heap(s) ? s->heap.data : s->sso; }
+static inline char *ztr_data_mut(ztr *s) {
+    ZTR_P_ASSERT(s != NULL);
+    return ztr_p_is_heap(s) ? s->heap.data : s->sso;
+}
 
 ztr_err ztr_set_len(ztr *s, size_t len);
 ztr_err ztr_detach(ztr *s, char **out);
@@ -237,7 +270,7 @@ typedef struct ztr_view {
     size_t len;
 } ztr_view;
 
-_Static_assert(sizeof(ztr_view) == sizeof(size_t) * 2, "unexpected ztr_view struct size");
+ZTR_P_STATIC_ASSERT(sizeof(ztr_view) == sizeof(size_t) * 2, "unexpected ztr_view struct size");
 
 /* Canonical empty view. data is always non-NULL and dereferenceable. */
 #ifdef __cplusplus
@@ -247,28 +280,26 @@ _Static_assert(sizeof(ztr_view) == sizeof(size_t) * 2, "unexpected ztr_view stru
 #endif
 
 /* Compile-time view from a string literal. No strlen call.
-   WARNING: Only use with string literals, not char* variables. On GCC/Clang,
-   passing a non-array argument is a compile-time error. */
-#if defined(__GNUC__) || defined(__clang__)
-#define ZTR_VIEW_LIT(s)                                                                            \
-    (__extension__({                                                                                \
-        _Static_assert(__builtin_types_compatible_p(__typeof__(s), char[sizeof(s)]),                 \
-                       "ZTR_VIEW_LIT requires a string literal");                                   \
-        (ztr_view){(s), sizeof(s) - 1};                                                            \
-    }))
+   The argument must be a string literal: `"" s ""` only compiles when s is
+   one, on every compiler, so a char pointer or a char array is rejected at
+   compile time. */
+#ifdef __cplusplus
+#define ZTR_VIEW_LIT(s) (ztr_view{"" s "", sizeof(s) - 1})
 #else
-#define ZTR_VIEW_LIT(s) ((ztr_view){(s), sizeof(s) - 1})
+#define ZTR_VIEW_LIT(s) ((ztr_view){"" s "", sizeof(s) - 1})
 #endif
 
-/* Printf helpers: printf("val=" ZTR_VIEW_FMT "\n", ZTR_VIEW_ARG(v)); */
+/* Printf helpers: printf("val=" ZTR_VIEW_FMT "\n", ZTR_VIEW_ARG(v));
+   ZTR_VIEW_ARG evaluates its argument more than once. */
 #define ZTR_VIEW_FMT "%.*s"
-#define ZTR_VIEW_ARG(v)                                                                            \
-    (int)((v).len > (size_t)INT_MAX ? (size_t)INT_MAX : (v).len), (v).data
+#define ZTR_VIEW_ARG(v) (int)((v).len > (size_t)INT_MAX ? (size_t)INT_MAX : (v).len), (v).data
 
 /* --- Construction (static inline, infallible) --- */
 
 static inline ztr_view ztr_view_from_buf(const char *buf, size_t len) {
-    if (!buf) return ZTR_VIEW_EMPTY;
+    if (!buf) {
+        return ZTR_VIEW_EMPTY;
+    }
     ztr_view v;
     v.data = buf;
     v.len = len;
@@ -276,7 +307,9 @@ static inline ztr_view ztr_view_from_buf(const char *buf, size_t len) {
 }
 
 static inline ztr_view ztr_view_from_cstr(const char *cstr) {
-    if (!cstr) return ZTR_VIEW_EMPTY;
+    if (!cstr) {
+        return ZTR_VIEW_EMPTY;
+    }
     ztr_view v;
     v.data = cstr;
     v.len = strlen(cstr);
@@ -287,7 +320,9 @@ static inline ztr_view ztr_view_from_cstr(const char *cstr) {
    while the view is in use — any mutation may reallocate, invalidating
    the view's data pointer. */
 static inline ztr_view ztr_view_from_ztr(const ztr *s) {
-    if (!s) return ZTR_VIEW_EMPTY;
+    if (!s) {
+        return ZTR_VIEW_EMPTY;
+    }
     ztr_view v;
     v.data = ztr_cstr(s);
     v.len = ztr_len(s);
@@ -297,9 +332,13 @@ static inline ztr_view ztr_view_from_ztr(const ztr *s) {
 /* Extract a sub-view. Clamped: pos >= len returns empty, count clamped to
    available bytes. No allocation, no UB. */
 static inline ztr_view ztr_view_substr(ztr_view v, size_t pos, size_t count) {
-    if (pos >= v.len) return ZTR_VIEW_EMPTY;
+    if (pos >= v.len) {
+        return ZTR_VIEW_EMPTY;
+    }
     size_t avail = v.len - pos;
-    if (count > avail) count = avail;
+    if (count > avail) {
+        count = avail;
+    }
     ztr_view out;
     out.data = v.data + pos;
     out.len = count;
@@ -315,9 +354,7 @@ static inline const char *ztr_view_data(ztr_view v) { return v.data; }
 static inline bool ztr_view_is_empty(ztr_view v) { return v.len == 0; }
 
 /* Returns '\0' if i >= len (matches ztr_at behavior). */
-static inline char ztr_view_at(ztr_view v, size_t i) {
-    return (i < v.len) ? v.data[i] : '\0';
-}
+static inline char ztr_view_at(ztr_view v, size_t i) { return (i < v.len) ? v.data[i] : '\0'; }
 
 /* --- Comparison --- */
 
@@ -328,7 +365,9 @@ int ztr_view_cmp_cstr(ztr_view v, const char *cstr);
 bool ztr_view_eq_ascii_nocase(ztr_view a, ztr_view b);
 
 static inline bool ztr_view_eq_ascii_nocase_cstr(ztr_view v, const char *cstr) {
-    if (!cstr) return v.len == 0;
+    if (!cstr) {
+        return v.len == 0;
+    }
     return ztr_view_eq_ascii_nocase(v, ztr_view_from_cstr(cstr));
 }
 
@@ -385,7 +424,9 @@ ztr_view ztr_view_trim_end(ztr_view v);
 /* --- Slice manipulation (clamped) --- */
 
 static inline ztr_view ztr_view_remove_prefix(ztr_view v, size_t n) {
-    if (n >= v.len) return ZTR_VIEW_EMPTY;
+    if (n >= v.len) {
+        return ZTR_VIEW_EMPTY;
+    }
     ztr_view out;
     out.data = v.data + n;
     out.len = v.len - n;
@@ -393,7 +434,9 @@ static inline ztr_view ztr_view_remove_prefix(ztr_view v, size_t n) {
 }
 
 static inline ztr_view ztr_view_remove_suffix(ztr_view v, size_t n) {
-    if (n >= v.len) return ZTR_VIEW_EMPTY;
+    if (n >= v.len) {
+        return ZTR_VIEW_EMPTY;
+    }
     ztr_view out;
     out.data = v.data;
     out.len = v.len - n;
@@ -408,7 +451,7 @@ typedef struct {
     bool ztr_p_done;
 } ztr_view_split_iter;
 
-_Static_assert(sizeof(ztr_view_split_iter) <= 48, "ztr_view_split_iter size check");
+ZTR_P_STATIC_ASSERT(sizeof(ztr_view_split_iter) <= 48, "ztr_view_split_iter size check");
 
 void ztr_view_split_begin(ztr_view_split_iter *it, ztr_view s, ztr_view delim);
 void ztr_view_split_begin_cstr(ztr_view_split_iter *it, ztr_view s, const char *delim);
@@ -421,9 +464,15 @@ bool ztr_view_is_valid_utf8(ztr_view v);
 
 /* --- Interop --- */
 
-/* Copy view data into an owned ztr. Works on both uninitialized (zeroed) and
-   already-initialized strings (frees existing content first). Safe when v
-   references s's own buffer (self-referential). */
+/* Copy view data into an owned ztr; same as ztr_assign_buf(s, v.data, v.len).
+   Unlike the other ztr_from_* functions, s MUST already be initialized (ztr_init,
+   = {0}, or a live string): its content is replaced. Passing an uninitialized
+   object is undefined behavior. Safe when v references s's own buffer
+   (self-referential). */
 ztr_err ztr_from_view(ztr *s, ztr_view v);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
 
 #endif /* ZTR_H */

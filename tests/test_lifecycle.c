@@ -640,7 +640,11 @@ TEST free_double_free_is_safe(void) {
     ztr s;
     ztr_from(&s, HEAP_STR);
     ztr_free(&s);
+    ASSERT(ztr_is_empty(&s));
+    ASSERT_EQ(ZTR_SSO_CAP, ztr_capacity(&s));
     ztr_free(&s); /* Must not crash or corrupt memory. */
+    ASSERT(ztr_is_empty(&s));
+    ASSERT_EQ(ZTR_SSO_CAP, ztr_capacity(&s));
     PASS();
 }
 
@@ -648,7 +652,10 @@ TEST free_sso_double_free_is_safe(void) {
     ztr s;
     ztr_from(&s, "hi");
     ztr_free(&s);
+    ASSERT(ztr_is_empty(&s));
     ztr_free(&s);
+    ASSERT(ztr_is_empty(&s));
+    ASSERT_STR_EQ("", ztr_cstr(&s));
     PASS();
 }
 

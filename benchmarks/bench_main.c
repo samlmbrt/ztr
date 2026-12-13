@@ -11,6 +11,10 @@
  * Build and run:  make bench
  */
 
+/* clock_gettime / CLOCK_MONOTONIC are POSIX, not ISO C: request them explicitly
+   because the build uses -std=c11 without GNU extensions. */
+#define _POSIX_C_SOURCE 200809L
+
 #include "ztr.h"
 
 #include <stdio.h>
@@ -36,9 +40,17 @@ static void report(const char *name, int iterations, double ms) {
     printf("  %-40s %10d ops  %8.2f ms  %12.0f ops/s\n", name, iterations, ms, ops_per_sec);
 }
 
-/* Prevent the compiler from optimizing away a value. */
-static volatile int bench_sink;
-static void do_not_optimize(const void *p) { bench_sink = *(const volatile char *)p; }
+/* Prevent the compiler from optimizing away a value: the empty asm statement
+   takes the pointer as an input and claims to clobber memory, so the compiler
+   must materialize the pointed-to object and cannot assume it is unchanged
+   afterwards. (Reading one byte through a volatile pointer is not enough: with
+   -O2 -flto the from+free loops were reduced to the loop counter.) */
+#if defined(__GNUC__) || defined(__clang__)
+static inline void do_not_optimize(const void *p) { __asm__ volatile("" : : "g"(p) : "memory"); }
+#else
+static volatile const void *bench_sink;
+static void do_not_optimize(const void *p) { bench_sink = p; }
+#endif
 
 /* ---- Lifecycle benchmarks ---- */
 
