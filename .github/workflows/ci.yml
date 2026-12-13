@@ -35,6 +35,81 @@ jobs:
       - name: Test
         run: cd build/sanitize && ctest --output-on-failure
 
+  release:
+    # The optimized build with NDEBUG: debug asserts compiled out, -O3 code paths.
+    name: Release build (${{ matrix.cc }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cc: gcc
+            cxx: g++
+          - cc: clang
+            cxx: clang++
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        env:
+          CC: ${{ matrix.cc }}
+        run: cmake --preset release
+
+      - name: Build
+        run: cmake --build build/release
+
+      - name: Test
+        run: cd build/release && ctest --output-on-failure
+
+      - name: C++ header check
+        run: make cxx-check CXX=${{ matrix.cxx }}
+
+  no-fmt:
+    # ZTR_NO_FMT removes the printf-style functions and the <stdio.h> dependency.
+    name: ZTR_NO_FMT build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          cmake -B build/nofmt -DCMAKE_BUILD_TYPE=Sanitize -DCMAKE_C_FLAGS=-DZTR_NO_FMT
+          cmake --build build/nofmt
+
+      - name: Test
+        run: cd build/nofmt && ctest --output-on-failure
+
+  fuzz:
+    name: Fuzz smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        env:
+          CC: clang
+        run: make fuzz
+
+      - name: Fuzz the parsing workload (60 s)
+        run: ./build/fuzz/ztr_fuzz corpus/ -max_len=4096 -max_total_time=60
+
+      - name: Fuzz every operation against the reference model (60 s)
+        run: ./build/fuzz/ztr_fuzz_ops corpus_ops/ -max_len=4096 -max_total_time=60
+
+  format:
+    name: Format check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Pinned: clang-format output changes between major versions.
+      - name: Install clang-format
+        run: pipx install clang-format==22.1.0
+
+      - name: Check formatting
+        run: make format-check
+
   valgrind:
     name: Valgrind (Ubuntu)
     runs-on: ubuntu-latest
@@ -50,7 +125,9 @@ jobs:
           cmake --build build/debug
 
       - name: Valgrind
-        run: valgrind --leak-check=full --error-exitcode=1 ./build/debug/ztr_tests
+        run: |
+          valgrind --leak-check=full --error-exitcode=1 ./build/debug/ztr_tests
+          valgrind --leak-check=full --error-exitcode=1 ./build/debug/ztr_tests_portable_paths
 
   coverage:
     name: Coverage
