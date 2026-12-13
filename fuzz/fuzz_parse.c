@@ -378,9 +378,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         (void)ztr_view_len(sub);
     }
     (void)ztr_view_substr(vs, 0, 0);
-    (void)ztr_view_substr(vs, ztr_view_len(vs), 5);        /* pos == len */
-    (void)ztr_view_substr(vs, ztr_view_len(vs) + 10, 5);   /* pos > len */
-    (void)ztr_view_substr(vs, 0, ZTR_NPOS);                /* count = SIZE_MAX */
+    (void)ztr_view_substr(vs, ztr_view_len(vs), 5);      /* pos == len */
+    (void)ztr_view_substr(vs, ztr_view_len(vs) + 10, 5); /* pos > len */
+    (void)ztr_view_substr(vs, 0, ZTR_NPOS);              /* count = SIZE_MAX */
 
     if (ztr_view_len(vs) > 2) {
         (void)ztr_view_remove_prefix(vs, 1);

@@ -148,4 +148,17 @@ if(ZTR_BUILD_FUZZ)
     target_compile_options(ztr_fuzz PRIVATE -fsanitize=fuzzer,address,undefined)
     target_link_options(ztr_fuzz PRIVATE -fsanitize=fuzzer,address,undefined)
 
+    # Model-based harness. It links its own build of the library, compiled with
+    # the harness allocator (fault injection, leak accounting) and with the
+    # integer sanitizer on top: unsigned wrap-around in length arithmetic is
+    # reported as an error.
+    add_library(ztr_fuzz_ops_lib STATIC src/ztr.c)
+    target_include_directories(ztr_fuzz_ops_lib PUBLIC src)
+    target_compile_options(ztr_fuzz_ops_lib PRIVATE
+        -include ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/fuzz_alloc.h
+        -fsanitize=fuzzer-no-link,integer -fno-sanitize-recover=integer)
+    add_executable(ztr_fuzz_ops fuzz/fuzz_ops.c)
+    target_link_libraries(ztr_fuzz_ops PRIVATE ztr_fuzz_ops_lib)
+    target_compile_options(ztr_fuzz_ops PRIVATE -fsanitize=fuzzer,address,undefined)
+    target_link_options(ztr_fuzz_ops PRIVATE -fsanitize=fuzzer,address,undefined)
 endif()

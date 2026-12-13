@@ -18,6 +18,7 @@ build/
 compile_commands.json
 .claude/
 corpus/
+corpus_ops/
 
 # Coverage
 *.gcno
