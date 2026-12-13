@@ -1,4 +1,4 @@
-# ZTR v1.3 API Reference
+# ZTR v1.4 API Reference
 
 ## 1. Overview
 
@@ -17,8 +17,8 @@
 
 - **Language:** C11 (requires `_Static_assert`, anonymous unions)
 - **Platforms:** Any with standard user-space virtual memory
-- **Dependencies:** C11 standard library only (`<string.h>`, `<stdlib.h>`, `<stdint.h>`, `<stddef.h>`, `<stdbool.h>`, `<limits.h>`)
-- **Optional dependency:** `<stdio.h>` (only when `ZTR_NO_FMT` is not defined)
+- **Dependencies:** C11 standard library only (`<string.h>`, `<stdlib.h>`, `<stdint.h>`, `<stddef.h>`, `<stdbool.h>`, `<limits.h>`, `<assert.h>`)
+- **Optional dependencies:** `<stdio.h>` and `<stdarg.h>` (only when `ZTR_NO_FMT` is not defined)
 
 ### Library Structure
 
@@ -103,7 +103,7 @@ _Static_assert(sizeof(ztr) == sizeof(size_t) * 3, "unexpected ztr struct size");
 | Maximum string length | `ZTR_MAX_LEN` = `SIZE_MAX >> 1` (~4.6 EB on 64-bit, ~1 GB on 32-bit) |
 | Zero-initialized      | `ztr s = {0}` is a valid empty SSO string                            |
 | `ztr_len` cost        | 1 load + 1 AND, zero branches                                        |
-| Pointer assumptions   | None                                                                 |
+| Pointer assumptions   | `sizeof(char *) == sizeof(size_t)`, checked by a static assert       |
 | Endianness concerns   | None                                                                 |
 
 ### Discriminator
@@ -156,10 +156,14 @@ typedef enum {
 
 - Functions that **cannot fail** return their value directly (`size_t`, `bool`, `const char*`, `void`).
 - Functions that **can fail** return `ztr_err`. Output goes through pointer parameters.
-- On error, output parameters are untouched. The `ztr` object is unmodified (strong guarantee).
+- On error, output parameters are untouched and the `ztr` being mutated is unmodified (strong guarantee). Two exceptions: a function that constructs a string (`ztr_from`, `ztr_from_buf`, `ztr_with_cap`, `ztr_fmt`, `ztr_clone`, `ztr_substr` into a different object, `ztr_join`, `ztr_join_cstr`) leaves its destination as a valid empty string on error, so `ztr_free` on it is always safe; and `ztr_utf8_next` reports a malformed sequence through `*cp` and advances `*pos` (see 6.9).
 - `ZTR_OK == 0`, so `if (ztr_func(...))` checks for error.
-- In debug builds (`#ifndef NDEBUG`), contract violations (NULL passed to infallible functions) trigger `assert`.
-- In release builds, infallible functions return safe defaults (`0`, `""`, `false`) for NULL input.
+
+### NULL arguments
+
+- **A NULL C string is the empty string.** Wherever a function takes a `const char *` C string (the needle of `ztr_find`, `ztr_rfind`, `ztr_contains`, `ztr_count`; the prefix, suffix, delimiter, replacement and separator arguments; the format of `ztr_fmt` / `ztr_append_fmt`; the string given to `ztr_from`, `ztr_append`, `ztr_insert`, `ztr_eq_cstr`, `ztr_cmp_cstr`), `NULL` behaves exactly like `""`, in every build. `ztr_assign(s, NULL)` additionally releases the heap buffer, like `ztr_free`.
+- **A NULL buffer with a length** (`ztr_from_buf`, `ztr_assign_buf`, `ztr_append_buf`, `ztr_insert_buf`) is the empty string when the length is 0 and `ZTR_ERR_NULL_ARG` otherwise.
+- **Everything else must not be NULL:** pointers to a `ztr`, iterators and output parameters. The exceptions are `ztr_free(NULL)` and `ztr_split_free(NULL, n)`, which do nothing, `ztr_view_from_ztr(NULL)`, which returns `ZTR_VIEW_EMPTY`, and the `parts` array of `ztr_join` / `ztr_join_cstr` when `count` is 0. Passing NULL anywhere else is a contract violation. Debug builds (`NDEBUG` not defined) stop with an `assert`; with `NDEBUG` the check is compiled out and the behaviour is undefined. See "Debug Invariant Checks" in section 11.
 
 ---
 
@@ -172,6 +176,8 @@ typedef enum {
 
 // Printf helpers for ztr (mirrors ZTR_VIEW_FMT/ZTR_VIEW_ARG).
 // len is clamped to INT_MAX to prevent sign-change UB in printf.
+// ZTR_ARG evaluates its argument more than once: pass a plain pointer, not an
+// expression with side effects.
 #define ZTR_FMT         "%.*s"
 #define ZTR_ARG(s)      (int)(ztr_len(s) > (size_t)INT_MAX             \
                               ? (size_t)INT_MAX : ztr_len(s)),          \
@@ -200,13 +206,17 @@ ztr_err ztr_from(ztr *s, const char *cstr);
 // Construct from a byte buffer with explicit length. Copies data.
 // The buffer need not be null-terminated.
 // Precondition: s must be uninitialized or freed.
-// Overflow check: returns ZTR_ERR_OVERFLOW if len + 1 would overflow.
+// NULL buf with len == 0 produces an empty string; NULL buf with len > 0
+// returns ZTR_ERR_NULL_ARG.
+// Returns ZTR_ERR_OVERFLOW if len > ZTR_MAX_LEN.
 ztr_err ztr_from_buf(ztr *s, const char *buf, size_t len);
 ```
 
 ```c
 // Construct with pre-allocated capacity. String is empty but can hold cap bytes
 // without reallocation.
+// Precondition: s must be uninitialized or freed.
+// Returns ZTR_ERR_OVERFLOW if cap > ZTR_MAX_LEN.
 ztr_err ztr_with_cap(ztr *s, size_t cap);
 ```
 
@@ -214,6 +224,11 @@ ztr_err ztr_with_cap(ztr *s, size_t cap);
 // Construct via printf-style formatting.
 // Only available when ZTR_NO_FMT is not defined.
 // Requires __attribute__((format(printf, 2, 3))) for compile-time format checking.
+// Precondition: s must be uninitialized or freed.
+// Output shorter than 256 bytes is formatted once, into a 256-byte stack buffer;
+// longer output is formatted a second time, straight into its heap buffer.
+// Returns ZTR_ERR_OVERFLOW if vsnprintf reports an error (an encoding error, or
+// output longer than INT_MAX).
 ztr_err ztr_fmt(ztr *s, const char *fmt, ...);
 ```
 
@@ -227,11 +242,14 @@ ztr_err ztr_clone(ztr *dst, const ztr *src);
 // Overwrite contents of an already-initialized ztr. Frees old content if needed.
 // This is the safe way to reassign a string to a new value.
 // Safe when cstr points into s (self-assignment).
+// NULL cstr clears the string and releases its heap buffer (like ztr_free).
 ztr_err ztr_assign(ztr *s, const char *cstr);
 ```
 
 ```c
 // Overwrite contents from a byte buffer with explicit length. Frees old content if needed.
+// When the new content fits the current capacity it is copied in place: no
+// allocation, the capacity is kept, and the call cannot fail.
 // Safe when buf points into s (self-assignment).
 // NULL buf with len == 0 clears the string (matches ztr_assign(s, NULL) behavior).
 // NULL buf with len > 0 returns ZTR_ERR_NULL_ARG.
@@ -319,7 +337,7 @@ bool ztr_eq_ascii_nocase(const ztr *a, const ztr *b);
 
 All search functions use byte offsets and return `ZTR_NPOS` (`(size_t)-1`) when not found.
 
-**Empty needle behavior:** Passing an empty string `""` as needle:
+**Empty needle behavior:** Passing an empty string `""` (or `NULL`, which means the same) as needle:
 
 - `ztr_find`: returns `start` if `start <= len`, otherwise `ZTR_NPOS`.
 - `ztr_rfind`: returns `start` if `start <= len`, otherwise `ztr_len(s)`.
@@ -332,7 +350,11 @@ All search functions use byte offsets and return `ZTR_NPOS` (`(size_t)-1`) when 
 ```c
 // Find first occurrence of needle starting at byte offset start.
 // Returns byte index or ZTR_NPOS.
-// Algorithm: memchr to skip to candidate positions, memcmp to verify.
+// Algorithm: memchr to skip to candidate positions, then verify. When false
+// candidates pile up (periodic or adversarial input), the search switches to a
+// rarest-byte filter and then to Two-Way string matching, so the worst case is
+// O(n + m) time with O(1) extra space. The same bound holds for every function
+// built on it (rfind, contains, count, replace, split).
 size_t ztr_find(const ztr *s, const char *needle, size_t start);
 
 // Find last occurrence of needle at or before byte offset start.
@@ -355,7 +377,7 @@ size_t ztr_count(const ztr *s, const char *needle);
 
 ### 6.5 Mutation
 
-Mutation functions that can fail return `ztr_err`. On error, `s` is unmodified (strong guarantee). Shrinking operations that never allocate (`ztr_erase`, `ztr_clear`, `ztr_truncate`, `ztr_shrink_to_fit`) return `void`. All mutation functions are safe when their input arguments point into the string being mutated (e.g., appending a string to itself).
+Mutation functions that can fail return `ztr_err`. On error, `s` is unmodified (strong guarantee). Operations that cannot fail (`ztr_erase`, `ztr_clear`, `ztr_truncate`, `ztr_shrink_to_fit`) return `void`: the first three never allocate, and `ztr_shrink_to_fit` may call `ZTR_REALLOC` to give memory back but ignores a failure. All mutation functions are safe when their input arguments point into the string being mutated (e.g., appending a string to itself).
 
 ```c
 // Append a null-terminated C string. Safe when cstr points into s.
@@ -373,13 +395,21 @@ ztr_err ztr_append_byte(ztr *s, char c);
 // Append via printf-style formatting.
 // Only available when ZTR_NO_FMT is not defined.
 // Requires __attribute__((format(printf, 2, 3))) for compile-time format checking.
+// Safe when an argument points into s, e.g. ztr_append_fmt(&s, "%s", ztr_cstr(&s)):
+// s is not touched until formatting has finished. Output shorter than 256 bytes
+// is formatted once, into a 256-byte stack buffer; longer output goes through a
+// temporary heap block.
+// Returns ZTR_ERR_OVERFLOW if vsnprintf reports an error.
 ztr_err ztr_append_fmt(ztr *s, const char *fmt, ...);
 
 // Insert a C string at byte position pos. Safe when cstr points into s.
-// Returns ZTR_ERR_OUT_OF_RANGE if pos > ztr_len(s).
+// Returns ZTR_ERR_OUT_OF_RANGE if pos > ztr_len(s), also when cstr is empty or
+// NULL: the position is validated before anything else.
 ztr_err ztr_insert(ztr *s, size_t pos, const char *cstr);
 
-// Insert a byte buffer with explicit length at byte position pos.
+// Insert a byte buffer with explicit length at byte position pos. Safe when buf
+// points into s. Errors, in this order: ZTR_ERR_OUT_OF_RANGE if pos > ztr_len(s)
+// (also when len is 0); ZTR_ERR_NULL_ARG if buf is NULL and len > 0.
 ztr_err ztr_insert_buf(ztr *s, size_t pos, const char *buf, size_t len);
 
 // Remove count bytes starting at byte position pos.
@@ -392,7 +422,14 @@ void ztr_erase(ztr *s, size_t pos, size_t count);
 ztr_err ztr_replace_first(ztr *s, const char *needle, const char *replacement);
 
 // Replace all non-overlapping occurrences of needle (left-to-right) with
-// replacement in a single pass, using at most one allocation.
+// replacement.
+// - Replacement not longer than the needle: the string is rewritten in place in
+//   one pass. No allocation, so it cannot fail, and the capacity is kept (call
+//   ztr_shrink_to_fit to give memory back).
+// - Replacement longer than the needle (or an argument that points into s): two
+//   passes (count, then build) and one allocation. When at least one match is
+//   found the result is built in a new exact-fit buffer, so reserved capacity is
+//   not kept and ZTR_ERR_ALLOC is possible.
 // Safe when needle or replacement point into s.
 // Empty needle is a no-op (returns ZTR_OK).
 ztr_err ztr_replace_all(ztr *s, const char *needle, const char *replacement);
@@ -440,6 +477,8 @@ Output parameters use output-first convention.
 ```c
 // Extract substring. out receives bytes s[pos..pos+count).
 // Clamps: if pos+count > len, takes to end. If pos >= len, out is empty.
+// Precondition: out must be uninitialized or freed, or be s itself;
+// ztr_substr(&s, &s, pos, count) narrows s in place without allocating.
 ztr_err ztr_substr(ztr *out, const ztr *s, size_t pos, size_t count);
 ```
 
@@ -476,6 +515,9 @@ bool ztr_split_next(ztr_split_iter *it, const char **part, size_t *part_len);
 // max_parts: maximum number of parts to produce. 0 means unlimited (split on
 //   every occurrence). The last part contains the remainder of the string.
 // Returns count through *count. Caller must call ztr_split_free.
+// The array costs sizeof(ztr) (24 bytes on 64-bit) per part, so a string of n
+// delimiters needs about 24 * n bytes: for untrusted input pass max_parts or
+// use the iterator.
 ztr_err ztr_split_alloc(const ztr *s, const char *delim,
                          ztr **parts, size_t *count, size_t max_parts);
 
@@ -487,9 +529,12 @@ void ztr_split_free(ztr *parts, size_t count);
 
 ```c
 // Join count strings with separator. Output-first convention.
+// Precondition: out must be uninitialized or freed, and must not be one of parts.
+// NULL sep means no separator.
 ztr_err ztr_join(ztr *out, const ztr *parts, size_t count, const char *sep);
 
-// Join C string array with separator.
+// Join C string array with separator. Same precondition on out. A NULL entry in
+// parts is treated as an empty string.
 ztr_err ztr_join_cstr(ztr *out, const char *const *parts, size_t count, const char *sep);
 ```
 
@@ -593,7 +638,7 @@ bool ztr_is_ascii(const ztr *s);
 | `ztr_is_empty`        | `bool`        | No             | Accessor       |
 | `ztr_capacity`        | `size_t`      | No             | Accessor       |
 | `ztr_at`              | `char`        | No             | Accessor       |
-| `ztr_err_str`         | `const char*` | No             | Accessor       |
+| `ztr_err_str`         | `const char*` | No             | Error handling |
 | `ztr_eq`              | `bool`        | No             | Comparison     |
 | `ztr_eq_cstr`         | `bool`        | No             | Comparison     |
 | `ztr_cmp`             | `int`         | No             | Comparison     |
@@ -618,7 +663,7 @@ bool ztr_is_ascii(const ztr *s);
 | `ztr_clear`           | `void`        | No             | Mutation       |
 | `ztr_truncate`        | `void`        | No             | Mutation       |
 | `ztr_reserve`         | `ztr_err`     | Yes            | Mutation       |
-| `ztr_shrink_to_fit`   | `void`        | No             | Mutation       |
+| `ztr_shrink_to_fit`   | `void`        | Realloc only   | Mutation       |
 | `ztr_trim`            | `void`        | No             | Transformation |
 | `ztr_trim_start`      | `void`        | No             | Transformation |
 | `ztr_trim_end`        | `void`        | No             | Transformation |
@@ -686,21 +731,30 @@ The `ZTR_MIN_HEAP_CAP` floor avoids repeated small reallocations when a string s
 `ztr_free()` does **not** zero the buffer contents before freeing. For security-sensitive data (passwords, tokens, keys), the old buffer contents persist in freed memory. Applications handling sensitive data should overwrite the buffer before freeing:
 
 ```c
-// Manual secure erase before free
+// Manual secure erase before free. Zero the whole capacity, not just the current
+// length: bytes past the length can still hold earlier, longer contents.
 char *buf = ztr_data_mut(&secret);
-explicit_bzero(buf, ztr_len(&secret));  // or memset_s, SecureZeroMemory
+explicit_bzero(buf, ztr_capacity(&secret));  // or memset_s, SecureZeroMemory
 ztr_free(&secret);
 ```
+
+Growing a string reallocates, which can leave earlier copies of the data in memory the allocator has already taken back. For secrets, reserve the final capacity up front with `ztr_with_cap` so the buffer never moves.
 
 A dedicated `ztr_free_secure()` using `explicit_bzero` / `memset_s` is planned for v2.
 
 ### Debug Invariant Checks
 
-In debug builds (`#ifndef NDEBUG`), the implementation should assert the null-terminator invariant on every accessor: in SSO mode, `assert(sso[ztr_len(s)] == '\0')`; in heap mode, `assert(data[ztr_len(s)] == '\0')`. This catches internal bugs where a mutation path fails to maintain the null terminator.
+When `NDEBUG` is not defined, contract violations stop the program with an `assert` instead of continuing on corrupt state:
+
+- Every function in `ztr.c` that takes a `ztr` checks it on entry: the pointer is not NULL, the length does not exceed the capacity, a heap-mode string has a buffer, and the byte at `[ztr_len(s)]` is the null terminator. Output parameters and iterators are checked for NULL.
+- `ztr_set_len`, `ztr_reserve` and `ztr_free` skip the terminator check. They are part of the `ztr_data_mut` workflow, where the caller may have written over the old terminator and `ztr_set_len` is the call that restores it.
+- The inline accessors in `ztr.h` (`ztr_len`, `ztr_cstr`, `ztr_capacity`, `ztr_is_empty`, `ztr_at`, `ztr_data_mut`, `ztr_append_byte`) check only that the pointer is not NULL, so they stay cheap. They follow the `NDEBUG` setting of the file that includes the header; the checks in `ztr.c` follow the setting `ztr.c` was compiled with.
+
+Defining `NDEBUG` removes every check: none of them is a security boundary, and release builds should define it (CMake's `Release` build type does). `tests/test_contract.c` verifies that each kind of violation is caught.
 
 ### Discriminator Safety
 
-Any function that writes the `len` field must ensure the high bit is set correctly for the current mode. `ztr_set_len()` rejects lengths >= `ZTR_HEAP_BIT` to prevent discriminator corruption. Internally, the library uses `ztr_p_set_len_sso()` and `ztr_p_set_len_heap()` helpers that always set the discriminator bit correctly.
+Any function that writes the `len` field must ensure the high bit is set correctly for the current mode. `ztr_set_len()` rejects lengths >= `ZTR_HEAP_BIT` to prevent discriminator corruption. Internally, `ztr.c` writes the length only through a few helpers (`ztr_p_set_len_sso()`, `ztr_p_set_len_heap()`, and `ztr_p_set_len()` / `ztr_p_add_len()`, which keep the current mode), so the discriminator bit is always correct.
 
 ---
 
@@ -716,7 +770,7 @@ Compile time and binary size. Hot accessors are inlined in the header; everythin
 
 ### Why the high-bit-of-len discriminator?
 
-This design maximizes SSO capacity (15 bytes on 64-bit, 7 on 32-bit) with no pointer assumptions, no endianness concerns, and a branchless `ztr_len` (one load + one AND). An alternative byte-0 tag approach was considered but sacrifices one byte of SSO capacity and requires assumptions about pointer bit patterns.
+This design maximizes SSO capacity (15 bytes on 64-bit, 7 on 32-bit) with no assumptions about pointer bit patterns, no endianness concerns, and a branchless `ztr_len` (one load + one AND). An alternative byte-0 tag approach was considered but sacrifices one byte of SSO capacity and requires assumptions about pointer bit patterns.
 
 ### Why branchless `ztr_len`?
 
@@ -797,14 +851,16 @@ _Static_assert(sizeof(ztr_view) == sizeof(size_t) * 2, "unexpected ztr_view stru
 #endif
 
 // Compile-time view from a string literal (no strlen, zero runtime cost).
-// WARNING: Only use with string literals, not char* variables.
-// On GCC/Clang, passing a non-array argument is a compile-time error
-// (enforced via __builtin_types_compatible_p). On other compilers, the
-// macro silently produces wrong results for non-literal arguments.
-#define ZTR_VIEW_LIT(s) ((ztr_view){(s), sizeof(s) - 1})
+// The argument must be a string literal: `"" s ""` only compiles when s is one,
+// so a char pointer or a char array is rejected at compile time on every
+// compiler. An embedded NUL is part of the view: ZTR_VIEW_LIT("a\0b").len == 3.
+// (In C++ the macro expands to ztr_view{"" s "", sizeof(s) - 1}.)
+#define ZTR_VIEW_LIT(s) ((ztr_view){"" s "", sizeof(s) - 1})
 
 // Printf helpers: printf("val=" ZTR_VIEW_FMT "\n", ZTR_VIEW_ARG(v));
 // View data is NOT null-terminated — always use these macros, never %s.
+// ZTR_VIEW_ARG evaluates its argument more than once: pass a plain variable, not
+// an expression with side effects.
 #define ZTR_VIEW_FMT       "%.*s"
 #define ZTR_VIEW_ARG(v)    (int)((v).len > (size_t)INT_MAX              \
                                 ? (size_t)INT_MAX : (v).len),           \
@@ -951,10 +1007,12 @@ bool ztr_view_is_valid_utf8(ztr_view v);
 ### 14.11 Interop
 
 ```c
-// Copy view data into an owned ztr. Allocates.
-// Unlike other ztr_from_* functions, also works on already-initialized strings
-// (frees existing content first). This is because views commonly reference the
-// target string's own buffer.
+// Copy view data into an owned ztr; same as ztr_assign_buf(s, v.data, v.len).
+// Unlike the other ztr_from_* functions, s MUST already be initialized
+// (ztr_init, = {0}, or a live string): its content is replaced, and its buffer
+// is reused when the data fits. Passing an uninitialized object is undefined
+// behavior. This is because views commonly reference the target string's own
+// buffer.
 // Safe when v references s's buffer (self-referential).
 ztr_err ztr_from_view(ztr *s, ztr_view v);
 ```

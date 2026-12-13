@@ -14,6 +14,7 @@ C's standard string handling (`char*` + `strlen` + `strcat` + manual `malloc`) i
 - **Small string optimization** — strings of 15 bytes or fewer (7 on 32-bit) live inline in the struct. No heap allocation, no pointer chasing.
 - **Branchless `ztr_len`** — length is always a single load + mask. No SSO/heap branching on the hottest accessor.
 - **Safe by default** — all mutation functions handle self-referential input (e.g., `ztr_append(&s, ztr_cstr(&s))`), check for integer overflow, and provide a strong guarantee (unmodified on error).
+- **Predictable search** — `memchr`-fast on ordinary input and linear time in the worst case, so an adversarial needle or haystack cannot make `ztr_find`, `ztr_count`, `ztr_replace_all` or split go quadratic.
 - **Zero-init is valid** — `ztr s = {0}` is a valid empty string. No constructor call required.
 - **`const char*` interop** — `ztr_cstr()` is always O(1) and null-terminated. Pass it directly to `printf`, `fopen`, `strcmp`, or any C API.
 - **Non-owning views** — `ztr_view` references slices of existing buffers without allocating. Zero-copy parsing, searching, and trimming.
@@ -25,9 +26,11 @@ C's standard string handling (`char*` + `strlen` + `strcat` + manual `malloc`) i
 Copy `src/ztr.h` and `src/ztr.c` into your project. Compile `ztr.c` with your existing build:
 
 ```sh
-cc -std=c11 -c ztr.c -o ztr.o
+cc -std=c11 -O2 -DNDEBUG -c ztr.c -o ztr.o
 ar rcs libztr.a ztr.o
 ```
+
+`-DNDEBUG` compiles out the debug contract checks (NULL pointers, broken invariants); leave it off while developing.
 
 ### With CMake
 
@@ -43,6 +46,8 @@ Or add to your project via `add_subdirectory`:
 add_subdirectory(ztr)
 target_link_libraries(your_target PRIVATE ztr)
 ```
+
+As a subproject, only the `ztr` library target is built: tests and `-Werror` are on by default only when ztr is the top-level project (`ZTR_BUILD_TESTS`, `ZTR_WERROR`). The library takes its optimization level from your build type and adds no machine-specific flags.
 
 ## Usage
 
@@ -207,7 +212,9 @@ if (err) {
 | `ZTR_ERR_INVALID_UTF8` | Byte sequence is not valid UTF-8 |
 | `ZTR_ERR_OVERFLOW` | Size computation would overflow |
 
-Functions that cannot fail return their value directly (`size_t`, `bool`, `const char*`, `void`). On error, the `ztr` object is always left unmodified (strong guarantee).
+Functions that cannot fail return their value directly (`size_t`, `bool`, `const char*`, `void`). On error, a `ztr` being mutated is left unmodified (strong guarantee), and a `ztr` being constructed is left as a valid empty string, so `ztr_free` is always safe.
+
+A `NULL` C string argument (a needle, prefix, delimiter, replacement, ...) is treated as `""`. A `NULL` `ztr *` is a contract violation: debug builds stop with an `assert`, and with `NDEBUG` the checks are compiled out.
 
 ## Build targets
 
@@ -215,17 +222,19 @@ Functions that cannot fail return their value directly (`size_t`, `bool`, `const
 |---|---|
 | `make test` | Build with AddressSanitizer + UBSan, run all tests |
 | `make debug` | Build debug (no sanitizers) |
-| `make release` | Build optimized (`-O2 -march=native -flto`) |
-| `make bench` | Build and run benchmarks |
-| `make fuzz` | Build libFuzzer harness |
+| `make release` | Build optimized (CMake `Release`: `-O3 -DNDEBUG`) |
+| `make bench` | Build and run benchmarks (`-O2 -march=native -flto`) |
+| `make fuzz` | Build the libFuzzer harnesses: `ztr_fuzz` (parsing workload) and `ztr_fuzz_ops` (every operation checked against a reference model, with allocation-failure injection) |
 | `make valgrind` | Run tests under Valgrind |
+| `make cxx-check` | Compile `ztr.h` as C++11 and link against the C library |
 | `make coverage` | Generate code coverage report |
 | `make format` | Run clang-format on all source files |
+| `make format-check` | Fail if any source file is not clang-formatted |
 | `make clean` | Remove all build artifacts |
 
 ## Compile-time configuration
 
-Define these before including `ztr.h` or pass them as compiler flags:
+These are read when `ztr.c` is compiled (the allocator macros also wherever `ztr.h` is included), so they must be the same for every translation unit. Pass them as compiler flags (`-DZTR_MIN_HEAP_CAP=32`, `-include my_alloc.h`) or, with CMake, through `target_compile_definitions(ztr PUBLIC ...)`. Defining them only in your own source file before including `ztr.h` does not change the compiled library.
 
 ```c
 // Custom allocator (default: malloc/realloc/free)
